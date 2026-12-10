@@ -1,0 +1,181 @@
+{
+  "id": "VipChashPedidoWa01",
+  "name": "01 · Shopify pedido nuevo → WhatsApp confirmación",
+  "active": false,
+  "nodes": [
+    {
+      "id": "a6467ec4-0502-5d81-97bf-2ec782d1a2e2",
+      "name": "Shopify: pedido creado",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "7344f7df-f63f-55e5-b152-c113ed0969ca",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify/orders-create",
+        "responseMode": "onReceived",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "6ad7792a-e293-54db-9338-7888fee4a81f",
+      "name": "Verificar y armar mensaje",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== Pedido nuevo de Shopify -> verifica firma, arma el WhatsApp de confirmación =====\n// Lee configuración de variables de entorno (ver .env.example).\nconst crypto = require('crypto');\n\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst order = item.json.body || {};\n\n// ---------- 1. Verificar firma HMAC de Shopify ----------\nasync function rawBody() {\n  try {\n    return await this.helpers.getBinaryDataBuffer(0, 'data');\n  } catch (e) {\n    const b = item.binary && item.binary.data;\n    if (b && b.data) return Buffer.from(b.data, 'base64');\n    return null;\n  }\n}\nconst secret = $env.SHOPIFY_WEBHOOK_SECRET || '';\nconst received = headers['x-shopify-hmac-sha256'] || '';\nconst raw = await rawBody.call(this);\nif (!secret || !raw || !received) {\n  throw new Error('Webhook rechazado: falta SHOPIFY_WEBHOOK_SECRET, cuerpo o cabecera HMAC.');\n}\nconst expected = crypto.createHmac('sha256', secret).update(raw).digest('base64');\nconst a = Buffer.from(expected);\nconst b = Buffer.from(String(received));\nif (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n  throw new Error('Webhook rechazado: firma HMAC inválida.');\n}\n\n// ---------- 2. No procesar dos veces el mismo webhook (Shopify reintenta) ----------\nconst store = $getWorkflowStaticData('global');\nstore.seen = store.seen || [];\nconst dedupeKey = String(order.id || headers['x-shopify-webhook-id'] || '');\nif (store.seen.includes(dedupeKey)) return [];\nstore.seen.push(dedupeKey);\nif (store.seen.length > 1000) store.seen = store.seen.slice(-1000);\n\n// ---------- 3. Datos del pedido ----------\nconst ship = order.shipping_address || {};\nconst bill = order.billing_address || {};\nconst cust = order.customer || {};\n\n// Teléfono Perú -> 51 + 9 dígitos (celular empieza con 9)\nfunction normalizePE(p) {\n  let d = String(p || '').replace(/\\D/g, '');\n  if (d.startsWith('0051')) d = d.slice(2);\n  if (d.length === 9 && d.startsWith('9')) d = '51' + d;\n  if (d.length === 11 && d.startsWith('519')) return d;\n  return null;\n}\nconst phone = [ship.phone, bill.phone, cust.phone, order.phone]\n  .map(normalizePE).find(Boolean) || null;\n\nfunction cap(s) {\n  return String(s || '').trim().toLowerCase().replace(/(^|\\s)\\S/g, (m) => m.toUpperCase());\n}\nconst firstName = cap((ship.first_name || cust.first_name || bill.first_name || '').split(' ')[0]) || 'hola';\n\nconst money = (v) => {\n  const n = Number(v || 0);\n  const cur = order.currency || 'PEN';\n  return (cur === 'PEN' ? 'S/ ' : cur + ' ') + n.toFixed(2);\n};\n\nconst items = (order.line_items || []).slice(0, 6).map((li) => {\n  const v = li.variant_title && li.variant_title !== 'Default Title' ? ` (${li.variant_title})` : '';\n  return `• ${li.quantity} x ${li.title}${v}`;\n});\nif ((order.line_items || []).length > 6) items.push('• y más productos…');\n\n// Lima Metropolitana + Callao vs provincia  [SUPUESTO: ajusta la lista si tu courier define otra zona]\nconst prov = String(ship.province || ship.province_code || '').toLowerCase();\nconst city = String(ship.city || '').toLowerCase();\nconst limaProvinciaFuera = ['huaral', 'huacho', 'huaura', 'barranca', 'cañete', 'canete', 'huarochiri', 'huarochirí', 'canta', 'yauyos', 'oyon', 'oyón', 'cajatambo', 'chancay', 'mala', 'paramonga'];\nconst isLima = /callao/.test(prov) || /callao/.test(city) ||\n  (/lima|lim/.test(prov) && !limaProvinciaFuera.some((c) => city.includes(c)));\nconst zona = isLima ? 'lima' : 'provincia';\nconst eta = isLima ? ($env.DELIVERY_LIMA || '24 a 48 horas hábiles') : ($env.DELIVERY_PROVINCIA || '2 a 5 días hábiles');\n\nconst address = [ship.address1, ship.address2, ship.city, ship.province].filter(Boolean).join(', ');\nconst store_name = $env.STORE_NAME || 'nuestra tienda';\nconst paid = order.financial_status === 'paid';\nconst orderName = order.name || ('#' + (order.order_number || ''));\n\nconst pago = paid\n  ? '✅ Tu pedido ya está *pagado*. Solo te queda recibirlo.'\n  : `✅ *Pagas al recibir* en la puerta de tu casa: efectivo, Yape o Plin. Sin adelantos, cero riesgo.`;\n\nconst text = [\n  `¡Hola ${firstName}! 👋 Gracias por tu compra en *${store_name}*.`,\n  ``,\n  `Te escribimos para confirmar tu pedido *${orderName}*:`,\n  ...items,\n  ``,\n  `💰 Total: *${money(order.total_price)}*`,\n  address ? `📍 Entrega en: ${address}` : null,\n  `🚚 Tiempo de entrega: ${eta}.`,\n  ``,\n  pago,\n  ``,\n  `Para coordinar tu envío, respóndenos con un número:`,\n  `*1* ✅ Confirmo mi pedido`,\n  `*2* ❌ Deseo cancelarlo`,\n  ``,\n  `Si algún dato está mal, escríbenos por aquí y lo corregimos al toque. 🙌`,\n].filter((l) => l !== null).join('\\n');\n\nreturn [{\n  json: {\n    sendable: Boolean(phone),\n    phone,\n    text,\n    orderGid: order.admin_graphql_api_id || (order.id ? `gid://shopify/Order/${order.id}` : null),\n    orderName,\n    zona,\n    tags: phone ? ['wa-pendiente', `zona-${zona}`] : ['wa-telefono-invalido', `zona-${zona}`],\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "e4a04e78-a0a8-5a64-94cc-9334e1ce16cc",
+      "name": "¿Teléfono válido?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "a89017a7-b3f8-5c19-9c0e-64d940680f1b",
+              "leftValue": "={{ $json.sendable }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0b6aa8a1-90c4-52d9-a290-42952bb41e63",
+      "name": "Evolution: enviar WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        -100
+      ],
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.EVOLUTION_URL }}/message/sendText/{{ $env.EVOLUTION_INSTANCE }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.EVOLUTION_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ number: $json.phone, text: $json.text, delay: 1500 }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "d043e736-6bdd-5828-967d-1dca4178ef57",
+      "name": "Etiquetar pedido en Shopify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ---- Helper Shopify Admin GraphQL (token por client credentials, cacheado 23 h) ----\nasync function shopifyToken(ctx) {\n  const store = $getWorkflowStaticData('global');\n  const now = Date.now();\n  if (store.shopifyToken && store.shopifyTokenExp > now) return store.shopifyToken;\n  const base = $env.SHOPIFY_ADMIN_BASE_URL || `https://${$env.SHOPIFY_SHOP}.myshopify.com`;\n  const res = await ctx.helpers.httpRequest({\n    method: 'POST',\n    url: `${base}/admin/oauth/access_token`,\n    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },\n    body: [\n      ['grant_type', 'client_credentials'],\n      ['client_id', $env.SHOPIFY_CLIENT_ID],\n      ['client_secret', $env.SHOPIFY_CLIENT_SECRET],\n    ].map(([k, v]) => `${k}=${encodeURIComponent(v || '')}`).join('&'),\n    json: true,\n  });\n  const data = typeof res === 'string' ? JSON.parse(res) : res;\n  if (!data.access_token) throw new Error('Shopify no devolvió access_token. Revisa SHOPIFY_CLIENT_ID/SECRET y que la app esté instalada.');\n  store.shopifyToken = data.access_token;\n  store.shopifyTokenExp = now + Math.min((data.expires_in || 86399) - 3600, 82800) * 1000;\n  return data.access_token;\n}\n\nasync function shopifyGQL(ctx, query, variables) {\n  const base = $env.SHOPIFY_ADMIN_BASE_URL || `https://${$env.SHOPIFY_SHOP}.myshopify.com`;\n  const token = await shopifyToken(ctx);\n  const res = await ctx.helpers.httpRequest({\n    method: 'POST',\n    url: `${base}/admin/api/${$env.SHOPIFY_API_VERSION || '2026-10'}/graphql.json`,\n    headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' },\n    body: { query, variables },\n    json: true,\n  });\n  if (res.errors) throw new Error('Shopify GraphQL: ' + JSON.stringify(res.errors));\n  return res.data;\n}\n\nasync function updateTags(ctx, id, add, remove) {\n  const out = {};\n  if (add && add.length) {\n    const d = await shopifyGQL(ctx, 'mutation($id:ID!,$t:[String!]!){tagsAdd(id:$id,tags:$t){userErrors{field message}}}', { id, t: add });\n    out.add = d.tagsAdd.userErrors;\n  }\n  if (remove && remove.length) {\n    const d = await shopifyGQL(ctx, 'mutation($id:ID!,$t:[String!]!){tagsRemove(id:$id,tags:$t){userErrors{field message}}}', { id, t: remove });\n    out.remove = d.tagsRemove.userErrors;\n  }\n  const errs = [...(out.add || []), ...(out.remove || [])];\n  if (errs.length) throw new Error('Shopify tags: ' + JSON.stringify(errs));\n  return out;\n}\n\n\n// ===== Etiqueta el pedido en Shopify según el resultado del envío =====\n// Etiquetas: wa-pendiente (esperando respuesta), wa-telefono-invalido, wa-error-envio, zona-lima / zona-provincia\nconst prep = $('Verificar y armar mensaje').first().json;\nconst sent = $input.first().json;\n\nlet tags = prep.tags;\nlet status = prep.sendable ? 'enviado' : 'telefono_invalido';\nif (prep.sendable && (sent.error || !sent.key)) {\n  tags = ['wa-error-envio', `zona-${prep.zona}`];\n  status = 'error_envio';\n}\nif (prep.orderGid) await updateTags(this, prep.orderGid, tags, []);\nreturn [{ json: { order: prep.orderName, phone: prep.phone, status, tags, evolution: sent } }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Shopify: pedido creado": {
+      "main": [
+        [
+          {
+            "node": "Verificar y armar mensaje",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verificar y armar mensaje": {
+      "main": [
+        [
+          {
+            "node": "¿Teléfono válido?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Teléfono válido?": {
+      "main": [
+        [
+          {
+            "node": "Evolution: enviar WhatsApp",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Etiquetar pedido en Shopify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evolution: enviar WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "Etiquetar pedido en Shopify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Lima",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {},
+  "tags": []
+}

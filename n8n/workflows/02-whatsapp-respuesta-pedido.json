@@ -1,0 +1,204 @@
+{
+  "id": "VipChashRespuestaWa02",
+  "name": "02 · WhatsApp respuesta → confirmar / cancelar pedido",
+  "active": false,
+  "nodes": [
+    {
+      "id": "a4daa953-9e19-55eb-8069-9f656bb0dfb8",
+      "name": "Evolution: mensaje recibido",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "8a5b9888-69d7-5a11-a387-9558812ec3c2",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "evolution/whatsapp",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "8974147b-4c1b-5fb7-bec7-b0a01f959f7b",
+      "name": "Interpretar respuesta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== Mensaje entrante de WhatsApp (Evolution API) -> ¿es respuesta a una confirmación? =====\nconst item = $input.first().json;\nconst token = (item.query && item.query.token) || '';\nif (!$env.EVOLUTION_WEBHOOK_TOKEN || token !== $env.EVOLUTION_WEBHOOK_TOKEN) {\n  throw new Error('Webhook de Evolution rechazado: token inválido.');\n}\nconst body = item.body || {};\nconst event = String(body.event || '').toLowerCase().replace('_', '.');\nif (event !== 'messages.upsert') return [];\nconst data = Array.isArray(body.data) ? body.data[0] : (body.data || {});\nconst key = data.key || {};\nif (key.fromMe) return [];\n\n// WhatsApp puede enviar el chat como @lid; buscamos el JID con número real.  [SUPUESTO: campos de Evolution v2.3]\nconst jids = [key.remoteJid, key.remoteJidAlt, key.senderPn, key.participantAlt, data.sender].filter(Boolean);\nconst jid = jids.find((j) => /@s\\.whatsapp\\.net$/.test(j));\nif (!jid) return [];\nconst phone = jid.split('@')[0].split(':')[0];\nif (!/^519\\d{8}$/.test(phone)) return [];\n\nconst m = data.message || {};\nconst text = (m.conversation || (m.extendedTextMessage && m.extendedTextMessage.text) ||\n  (m.buttonsResponseMessage && m.buttonsResponseMessage.selectedDisplayText) ||\n  (m.listResponseMessage && m.listResponseMessage.title) || '').trim();\n\nconst norm = text.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9 ]/g, ' ').trim();\nconst words = norm.split(/\\s+/).filter(Boolean);\nconst short = words.length <= 3 && !/\\b(se|que|cuando|donde|como|llega|puedo|tengo|hay|esta)\\b/.test(norm);\nlet intent = 'otro';\nif ((short && /^(1|si|sii+|confirmo|confirmar|confirmado|ok|okey|dale|listo|claro|correcto)$/.test(words[0] || '')) || /\\bconfirm/.test(norm)) intent = 'confirmar';\nif ((short && /^(2|no|cancelar|cancelo|cancela)$/.test(words[0] || '')) || /\\bcancel|\\banul|ya no (lo |la )?quiero|^no\\b.*confirm/.test(norm)) intent = 'cancelar';\nif (!text && (m.audioMessage || m.imageMessage || m.stickerMessage)) intent = 'otro';\n\nreturn [{ json: { phone, pushName: data.pushName || '', text, intent } }];\n"
+      }
+    },
+    {
+      "id": "e985cabc-606d-5d6e-86d0-c4504bf4a18d",
+      "name": "Buscar pedido pendiente",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ---- Helper Shopify Admin GraphQL (token por client credentials, cacheado 23 h) ----\nasync function shopifyToken(ctx) {\n  const store = $getWorkflowStaticData('global');\n  const now = Date.now();\n  if (store.shopifyToken && store.shopifyTokenExp > now) return store.shopifyToken;\n  const base = $env.SHOPIFY_ADMIN_BASE_URL || `https://${$env.SHOPIFY_SHOP}.myshopify.com`;\n  const res = await ctx.helpers.httpRequest({\n    method: 'POST',\n    url: `${base}/admin/oauth/access_token`,\n    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },\n    body: [\n      ['grant_type', 'client_credentials'],\n      ['client_id', $env.SHOPIFY_CLIENT_ID],\n      ['client_secret', $env.SHOPIFY_CLIENT_SECRET],\n    ].map(([k, v]) => `${k}=${encodeURIComponent(v || '')}`).join('&'),\n    json: true,\n  });\n  const data = typeof res === 'string' ? JSON.parse(res) : res;\n  if (!data.access_token) throw new Error('Shopify no devolvió access_token. Revisa SHOPIFY_CLIENT_ID/SECRET y que la app esté instalada.');\n  store.shopifyToken = data.access_token;\n  store.shopifyTokenExp = now + Math.min((data.expires_in || 86399) - 3600, 82800) * 1000;\n  return data.access_token;\n}\n\nasync function shopifyGQL(ctx, query, variables) {\n  const base = $env.SHOPIFY_ADMIN_BASE_URL || `https://${$env.SHOPIFY_SHOP}.myshopify.com`;\n  const token = await shopifyToken(ctx);\n  const res = await ctx.helpers.httpRequest({\n    method: 'POST',\n    url: `${base}/admin/api/${$env.SHOPIFY_API_VERSION || '2026-10'}/graphql.json`,\n    headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' },\n    body: { query, variables },\n    json: true,\n  });\n  if (res.errors) throw new Error('Shopify GraphQL: ' + JSON.stringify(res.errors));\n  return res.data;\n}\n\nasync function updateTags(ctx, id, add, remove) {\n  const out = {};\n  if (add && add.length) {\n    const d = await shopifyGQL(ctx, 'mutation($id:ID!,$t:[String!]!){tagsAdd(id:$id,tags:$t){userErrors{field message}}}', { id, t: add });\n    out.add = d.tagsAdd.userErrors;\n  }\n  if (remove && remove.length) {\n    const d = await shopifyGQL(ctx, 'mutation($id:ID!,$t:[String!]!){tagsRemove(id:$id,tags:$t){userErrors{field message}}}', { id, t: remove });\n    out.remove = d.tagsRemove.userErrors;\n  }\n  const errs = [...(out.add || []), ...(out.remove || [])];\n  if (errs.length) throw new Error('Shopify tags: ' + JSON.stringify(errs));\n  return out;\n}\n\n\n// ===== Busca el pedido pendiente de ese teléfono y decide respuesta + etiquetas =====\nconst msg = $input.first().json;\nconst since = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString().slice(0, 10);\nconst data = await shopifyGQL(this, `query($q:String!){\n  orders(first: 50, sortKey: CREATED_AT, reverse: true, query: $q) {\n    nodes { id name tags displayFinancialStatus\n      totalPriceSet { shopMoney { amount currencyCode } }\n      phone customer { firstName phone } shippingAddress { firstName phone } billingAddress { phone } }\n  }\n}`, { q: `tag:wa-pendiente AND created_at:>=${since}` });\n\nconst last9 = (p) => String(p || '').replace(/\\D/g, '').slice(-9);\nconst target = last9(msg.phone);\nconst order = (data.orders.nodes || []).find((o) =>\n  [o.phone, o.customer && o.customer.phone, o.shippingAddress && o.shippingAddress.phone, o.billingAddress && o.billingAddress.phone]\n    .some((p) => p && last9(p) === target));\nif (!order) return []; // No hay pedido pendiente: es otra conversación, la atiende un humano.\n\nconst cap = (s) => String(s || '').trim().toLowerCase().replace(/(^|\\s)\\S/g, (x) => x.toUpperCase());\nconst name = cap(((order.shippingAddress && order.shippingAddress.firstName) || (order.customer && order.customer.firstName) || msg.pushName || '').split(' ')[0]);\nconst hola = name ? `, ${name}` : '';\nconst amt = order.totalPriceSet.shopMoney;\nconst total = (amt.currencyCode === 'PEN' ? 'S/ ' : amt.currencyCode + ' ') + Number(amt.amount).toFixed(2);\nconst paid = order.displayFinancialStatus === 'PAID';\n\nlet reply = null, add = [], remove = [];\nif (msg.intent === 'confirmar') {\n  add = ['wa-confirmado']; remove = ['wa-pendiente', 'wa-revisar'];\n  reply = [\n    `¡Listo${hola}! ✅ Tu pedido *${order.name}* quedó *confirmado*.`,\n    ``,\n    `Ya lo estamos preparando para el envío. El courier te contactará antes de llegar. 🚚`,\n    paid ? `Tu pedido ya está pagado, solo recíbelo.` : `Ten a la mano *${total}* para pagar al recibir: efectivo, Yape o Plin.`,\n    ``,\n    `¡Gracias por confiar en nosotros! 🙌`,\n  ].join('\\n');\n} else if (msg.intent === 'cancelar') {\n  add = ['wa-cancelado']; remove = ['wa-pendiente', 'wa-revisar'];\n  reply = [\n    `Entendido${hola}. Registramos la cancelación de tu pedido *${order.name}* y no se te enviará nada. 👍`,\n    ``,\n    `Si cambias de opinión o quieres otro producto, escríbenos por aquí cuando gustes. ¡Que tengas un excelente día! 🙏`,\n  ].join('\\n');\n} else if (!order.tags.includes('wa-revisar')) {\n  // Primera vez que escribe otra cosa: respuesta amable una sola vez y aviso al equipo.\n  add = ['wa-revisar'];\n  reply = [\n    `¡Gracias por escribirnos${hola}! 😊 Un asesor te responde en breve.`,\n    ``,\n    `Si solo deseas confirmar tu pedido *${order.name}*, responde *1*. Para cancelarlo, responde *2*.`,\n  ].join('\\n');\n}\n\nreturn [{ json: { phone: msg.phone, intent: msg.intent, orderGid: order.id, orderName: order.name, reply, add, remove, hasReply: Boolean(reply) } }];\n"
+      }
+    },
+    {
+      "id": "b5175671-bc6a-5581-bb46-913b9a510a85",
+      "name": "¿Responder?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cdaea7ae-05c2-5a19-a3c7-a540edb82d32",
+              "leftValue": "={{ $json.hasReply }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "2a7fdf34-dde9-54ac-88d2-e971b8c27b22",
+      "name": "Evolution: responder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        -100
+      ],
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.EVOLUTION_URL }}/message/sendText/{{ $env.EVOLUTION_INSTANCE }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.EVOLUTION_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ number: $json.phone, text: $json.reply, delay: 1500 }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "def1f332-9631-5033-801f-a64c1d0797ec",
+      "name": "Actualizar etiquetas en Shopify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ---- Helper Shopify Admin GraphQL (token por client credentials, cacheado 23 h) ----\nasync function shopifyToken(ctx) {\n  const store = $getWorkflowStaticData('global');\n  const now = Date.now();\n  if (store.shopifyToken && store.shopifyTokenExp > now) return store.shopifyToken;\n  const base = $env.SHOPIFY_ADMIN_BASE_URL || `https://${$env.SHOPIFY_SHOP}.myshopify.com`;\n  const res = await ctx.helpers.httpRequest({\n    method: 'POST',\n    url: `${base}/admin/oauth/access_token`,\n    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },\n    body: [\n      ['grant_type', 'client_credentials'],\n      ['client_id', $env.SHOPIFY_CLIENT_ID],\n      ['client_secret', $env.SHOPIFY_CLIENT_SECRET],\n    ].map(([k, v]) => `${k}=${encodeURIComponent(v || '')}`).join('&'),\n    json: true,\n  });\n  const data = typeof res === 'string' ? JSON.parse(res) : res;\n  if (!data.access_token) throw new Error('Shopify no devolvió access_token. Revisa SHOPIFY_CLIENT_ID/SECRET y que la app esté instalada.');\n  store.shopifyToken = data.access_token;\n  store.shopifyTokenExp = now + Math.min((data.expires_in || 86399) - 3600, 82800) * 1000;\n  return data.access_token;\n}\n\nasync function shopifyGQL(ctx, query, variables) {\n  const base = $env.SHOPIFY_ADMIN_BASE_URL || `https://${$env.SHOPIFY_SHOP}.myshopify.com`;\n  const token = await shopifyToken(ctx);\n  const res = await ctx.helpers.httpRequest({\n    method: 'POST',\n    url: `${base}/admin/api/${$env.SHOPIFY_API_VERSION || '2026-10'}/graphql.json`,\n    headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' },\n    body: { query, variables },\n    json: true,\n  });\n  if (res.errors) throw new Error('Shopify GraphQL: ' + JSON.stringify(res.errors));\n  return res.data;\n}\n\nasync function updateTags(ctx, id, add, remove) {\n  const out = {};\n  if (add && add.length) {\n    const d = await shopifyGQL(ctx, 'mutation($id:ID!,$t:[String!]!){tagsAdd(id:$id,tags:$t){userErrors{field message}}}', { id, t: add });\n    out.add = d.tagsAdd.userErrors;\n  }\n  if (remove && remove.length) {\n    const d = await shopifyGQL(ctx, 'mutation($id:ID!,$t:[String!]!){tagsRemove(id:$id,tags:$t){userErrors{field message}}}', { id, t: remove });\n    out.remove = d.tagsRemove.userErrors;\n  }\n  const errs = [...(out.add || []), ...(out.remove || [])];\n  if (errs.length) throw new Error('Shopify tags: ' + JSON.stringify(errs));\n  return out;\n}\n\n\n// ===== Actualiza etiquetas del pedido en Shopify =====\nconst d = $('Buscar pedido pendiente').first().json;\nif (d.add.length || d.remove.length) await updateTags(this, d.orderGid, d.add, d.remove);\nreturn [{ json: { order: d.orderName, intent: d.intent, added: d.add, removed: d.remove } }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Evolution: mensaje recibido": {
+      "main": [
+        [
+          {
+            "node": "Interpretar respuesta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Interpretar respuesta": {
+      "main": [
+        [
+          {
+            "node": "Buscar pedido pendiente",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Buscar pedido pendiente": {
+      "main": [
+        [
+          {
+            "node": "¿Responder?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Responder?": {
+      "main": [
+        [
+          {
+            "node": "Evolution: responder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Actualizar etiquetas en Shopify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evolution: responder": {
+      "main": [
+        [
+          {
+            "node": "Actualizar etiquetas en Shopify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Lima",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {},
+  "tags": []
+}
